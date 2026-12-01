@@ -18,9 +18,30 @@ On GNOME Wayland, use Settings → Keyboard → View and Customize Shortcuts →
 
 - **Voice note:** record the default microphone. **Meeting:** uses the same mic and optionally mixes in a PipeWire/PulseAudio sink monitor. For a physical meeting leave system audio off. System audio includes any sound played through the selected sink. If the default monitor differs from the desired one, find its name with `pactl list short sources` on the host and set it in the app.
 - **Stop & transcribe** finalizes a local WAV and sends it in four-minute chunks to a Whisper OpenAI-compatible transcription endpoint. If transcription fails, select the saved recording and use **Transcribe** again.
+- **Label speakers** runs diarization on an existing recording and puts the result in the **Speakers** tab and `speakers.txt`. It leaves the original transcript intact.
 - **Summarize** sends transcript text, not audio, to the configured Ollama chat model. Whisper does transcription, not text summarization. Long transcripts get section summaries. Review output before relying on it.
 - Saved files: `~/.var/app/io.github.harsh098.MeetingRecorder/data/sessions/`. No automatic uploads or analytics. Audio and transcripts are sent only to the endpoints you configure when processing is requested.
 
 ## Endpoint settings
 
-Defaults: Whisper `http://127.0.0.1:8178/v1`; Ollama `http://127.0.0.1:11434/v1` and `qwen2.5:0.5b`. On Bluefin you can instead use `https://whisper.platform.home.arpa/v1` and `https://ollama.platform.home.arpa/v1`; paste the homelab CA certificate (not a private key) into the CA field. Other hosts must be able to reach the configured services. This version makes one mixed meeting recording, with no speaker diarization.
+Defaults: Whisper `http://127.0.0.1:8178/v1`; Ollama `http://127.0.0.1:11434/v1` and `qwen2.5:0.5b`. On Bluefin you can instead use `https://whisper.platform.home.arpa/v1` and `https://ollama.platform.home.arpa/v1`; paste the homelab CA certificate (not a private key) into the CA field. Other hosts must be able to reach the configured services.
+
+## Speaker diarization
+
+The Flatpak uses a separate CPU worker on the same host. Install [uv](https://docs.astral.sh/uv/), then run from a checkout of this repo:
+
+```sh
+venv="$HOME/.local/share/meeting-recorder/diarization-venv"
+uv venv --python 3.12 "$venv"
+uv pip install --python "$venv/bin/python" --index-url https://download.pytorch.org/whl/cpu torch==2.8.0 torchaudio==2.8.0
+uv pip install --python "$venv/bin/python" pyannote.audio==4.1.1 torchcodec==0.7.0 torch==2.8.0 torchaudio==2.8.0
+```
+
+Accept the [Community-1 model terms](https://huggingface.co/pyannote/speaker-diarization-community-1) and authenticate on the host:
+
+```sh
+"$venv/bin/hf" auth login
+"$venv/bin/python" diarize_worker.py
+```
+
+When the worker reports ready, select a recording and click **Label speakers**. The worker accepts recordings up to two hours at `127.0.0.1:8181`; it does not send audio to Hugging Face. You can pass `--model-dir` to use a previously downloaded Community-1 snapshot. Whisper must support `verbose_json` timestamps. Speaker numbers are per recording, not identities. For meetings captured as one mix, overlapping speech can produce uncertain or incorrect labels.

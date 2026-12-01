@@ -9,6 +9,7 @@ import uuid
 import wave
 from datetime import datetime
 from pathlib import Path
+from bisect import bisect_right
 
 import gi
 
@@ -41,7 +42,64 @@ def request(base, route, body, content_type, ca):
         return json.load(response)
 
 
-def transcribe(path, settings):
+def speaker_lines(segments, turns, offset):
+    ends = [turn['end'] for turn in turns]
+    names = {}
+    for turn in turns:
+        if turn['speaker'] not in names:
+            names[turn['speaker']] = f'Speaker {len(names) + 1}'
+
+    def label(start, end):
+        start, end = start + offset, end + offset
+        best, speaker = 0, 'Unknown speaker'
+        for i in range(bisect_right(ends, start), len(turns)):
+            turn = turns[i]
+            if turn['start'] >= end:
+                break
+            overlap = min(end, turn['end']) - max(start, turn['start'])
+            if overlap > best:
+                best, speaker = overlap, names[turn['speaker']]
+            elif overlap == best and speaker != names[turn['speaker']]:
+                speaker = 'Unknown speaker'
+        return speaker
+
+    for segment in segments:
+        text = segment['text'].strip()
+        if not text:
+            continue
+        words = segment.get('words') or []
+        if ''.join(word['word'] for word in words).strip() != text:
+            words = [{'word': segment['text'], 'start': segment['start'], 'end': segment['end']}]
+        groups = []
+        for word in words:
+            start, end = word['start'], word['end']
+            speaker = groups[-1][1] if end <= start and groups else label(start, end)
+            if groups and groups[-1][1] == speaker:
+                groups[-1][2].append(word['word'])
+            else:
+                groups.append((start, speaker, [word['word']]))
+        for start, speaker, parts in groups:
+            seconds = int(start + offset)
+            yield f'[{seconds // 60:02d}:{seconds % 60:02d}] {speaker}: {"".join(parts).strip()}'
+
+
+def diarize(path):
+    # Do not send captured audio through an environment-configured proxy.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with path.open('rb') as audio:
+            req = urllib.request.Request(
+                'http://127.0.0.1:8181/diarize', data=audio,
+                headers={'Content-Type': 'audio/wav', 'Content-Length': str(path.stat().st_size)})
+            with opener.open(req, timeout=1800) as response:
+                return sorted(json.load(response)['turns'], key=lambda turn: turn['start'])
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f'Pyannote worker rejected the recording: HTTP {exc.code} {exc.reason}') from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError('Start the local pyannote worker on port 8181 and retry.') from exc
+
+
+def transcribe(path, settings, turns=None):
     result = []
     with wave.open(str(path), 'rb') as audio:
         rate = audio.getframerate()
@@ -51,11 +109,20 @@ def transcribe(path, settings):
                 clip.setparams(audio.getparams())
                 clip.writeframes(audio.readframes(rate * 240))
             boundary = uuid.uuid4().hex
-            body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="clip.wav"\r\n'
-                    'Content-Type: audio/wav\r\n\r\n').encode() + buf.getvalue() + f'\r\n--{boundary}--\r\n'.encode()
-            text = request(settings['whisper'], '/audio/transcriptions', body,
-                           f'multipart/form-data; boundary={boundary}', settings['ca'])['text'].strip()
-            if text:
+            body = b''
+            if turns is not None:
+                body = (f'--{boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\n'
+                        'verbose_json\r\n').encode()
+            body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="clip.wav"\r\n'
+                     'Content-Type: audio/wav\r\n\r\n').encode() + buf.getvalue() + f'\r\n--{boundary}--\r\n'.encode()
+            response = request(settings['whisper'], '/audio/transcriptions', body,
+                               f'multipart/form-data; boundary={boundary}', settings['ca'])
+            text = response['text'].strip()
+            if turns is not None and text:
+                if not response.get('segments'):
+                    raise ValueError('Whisper did not return timestamped segments (verbose_json).')
+                result.extend(speaker_lines(response['segments'], turns, offset / rate))
+            elif text:
                 result.append(f'[{offset // rate // 60:02d}:{offset // rate % 60:02d}] {text}')
     if not result:
         raise ValueError('No speech was transcribed. The audio is still saved.')
@@ -112,6 +179,7 @@ class Recorder(Gtk.Application):
         self.meeting = button('Meeting', lambda *_: self.start('meeting'))
         self.stop = button('Stop & transcribe', self.finish)
         self.retry = button('Transcribe', lambda *_: self.process_transcript())
+        self.speakers = button('Label speakers', lambda *_: self.process_speakers())
         self.summary = button('Summarize', lambda *_: self.process_summary())
         self.output = Gtk.CheckButton(label='Include system audio for meetings')
         layout.append(self.output)
@@ -124,7 +192,8 @@ class Recorder(Gtk.Application):
         layout.append(notebook)
         self.transcript = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
         self.summary_text = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
-        for title, view in [('Transcript', self.transcript), ('Summary', self.summary_text)]:
+        self.speaker_text = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        for title, view in [('Transcript', self.transcript), ('Speakers', self.speaker_text), ('Summary', self.summary_text)]:
             scroll = Gtk.ScrolledWindow()
             scroll.set_child(view)
             notebook.append_page(scroll, Gtk.Label(label=title))
@@ -178,7 +247,8 @@ class Recorder(Gtk.Application):
     def select_session(self, *_):
         index = self.selector.get_selected()
         self.session = self.sessions[index] if index < len(self.sessions) else None
-        for name, view in [('transcript.txt', self.transcript), ('summary.txt', self.summary_text)]:
+        for name, view in [('transcript.txt', self.transcript), ('speakers.txt', self.speaker_text),
+                           ('summary.txt', self.summary_text)]:
             path = self.session / name if self.session else None
             view.get_buffer().set_text(path.read_text() if path and path.is_file() else '')
         self.controls()
@@ -189,6 +259,7 @@ class Recorder(Gtk.Application):
             widget.set_sensitive(free)
         self.stop.set_sensitive(self.pipeline is not None and not self.busy)
         self.retry.set_sensitive(free and self.session is not None)
+        self.speakers.set_sensitive(free and self.session is not None)
         self.summary.set_sensitive(bool(free and self.session and (self.session / 'transcript.txt').is_file()))
 
     def close_request(self, *_):
@@ -254,6 +325,12 @@ class Recorder(Gtk.Application):
 
     def process_transcript(self):
         self.run_job('Transcribing…', 'transcript.txt', lambda folder, settings: transcribe(folder / 'recording.wav', settings))
+
+    def process_speakers(self):
+        def label(folder, settings):
+            path = folder / 'recording.wav'
+            return transcribe(path, settings, turns=diarize(path))
+        self.run_job('Labeling speakers…', 'speakers.txt', label)
 
     def process_summary(self):
         self.run_job('Summarizing…', 'summary.txt', lambda folder, settings: summarize((folder / 'transcript.txt').read_text(), settings))
