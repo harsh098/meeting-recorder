@@ -25,6 +25,7 @@ On GNOME Wayland, use Settings → Keyboard → View and Customize Shortcuts →
 ## Endpoint settings
 
 Defaults: Whisper `http://127.0.0.1:8178/v1`; Ollama `http://127.0.0.1:11434/v1` and `qwen2.5:0.5b`. On Bluefin you can instead use `https://whisper.platform.home.arpa/v1` and `https://ollama.platform.home.arpa/v1`; paste the homelab CA certificate (not a private key) into the CA field. Other hosts must be able to reach the configured services.
+On first launch the setup panel opens automatically. Review the endpoints and save them; reopen the panel to change them later.
 
 ## Speaker diarization
 
@@ -37,11 +38,16 @@ uv pip install --python "$venv/bin/python" --index-url https://download.pytorch.
 uv pip install --python "$venv/bin/python" pyannote.audio==4.1.1 torchcodec==0.7.0 torch==2.8.0 torchaudio==2.8.0
 ```
 
-Accept the [Community-1 model terms](https://huggingface.co/pyannote/speaker-diarization-community-1) and authenticate on the host:
+Accept the [Community-1 model terms](https://huggingface.co/pyannote/speaker-diarization-community-1), then run the host setup from a desktop terminal:
 
 ```sh
-"$venv/bin/hf" auth login
-"$venv/bin/python" diarize_worker.py
+install -Dm644 diarize_worker.py "$(dirname "$venv")/diarize_worker.py"
+install -Dm644 systemd/meeting-diarization.service "$HOME/.config/systemd/user/meeting-diarization.service"
+loginctl enable-linger "$USER"
+"$venv/bin/python" setup_pyannote.py
+curl -fsS http://127.0.0.1:8181/health
 ```
+
+Setup prompts privately for a read token and optionally an HTTP(S) proxy URL for the Hugging Face download (`HTTPS_PROXY`). It saves the token in the desktop Secret Service keyring and validates the pinned snapshot before activating it. Re-run setup to reuse or replace the token. Neither the proxy nor the keyring is needed at boot.
 
 When the worker reports ready, select a recording and click **Label speakers**. The worker accepts recordings up to two hours at `127.0.0.1:8181`; it does not send audio to Hugging Face. You can pass `--model-dir` to use a previously downloaded Community-1 snapshot. Whisper must support `verbose_json` timestamps. Speaker numbers are per recording, not identities. For meetings captured as one mix, overlapping speech can produce uncertain or incorrect labels.

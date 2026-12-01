@@ -1,8 +1,10 @@
 [Unit]
 Description=Meeting Recorder local pyannote worker
+ConditionPathExists=%h/.local/share/meeting-recorder/community-1/config.yaml
 
 [Service]
-ExecStart=%h/.local/share/meeting-recorder/diarization-venv/bin/python %h/.local/share/meeting-recorder/diarize_worker.py
+Environment=HF_HUB_OFFLINE=1
+ExecStart=%h/.local/share/meeting-recorder/diarization-venv/bin/python %h/.local/share/meeting-recorder/diarize_worker.py --model-dir %h/.local/share/meeting-recorder/community-1
 Restart=on-failure
 RestartSec=30s
 RestartPreventExitStatus=2

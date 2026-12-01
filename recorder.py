@@ -197,7 +197,7 @@ class Recorder(Gtk.Application):
             scroll = Gtk.ScrolledWindow()
             scroll.set_child(view)
             notebook.append_page(scroll, Gtk.Label(label=title))
-        expander = Gtk.Expander(label='Endpoint settings')
+        expander = Gtk.Expander(label='Setup and endpoint settings', expanded=not CONFIG.exists())
         layout.append(expander)
         settings_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         expander.set_child(settings_box)
@@ -215,11 +215,16 @@ class Recorder(Gtk.Application):
         ca_box.set_child(self.ca)
         settings_box.append(Gtk.Label(label='Optional private CA certificate (paste PEM)'))
         settings_box.append(ca_box)
+        settings_box.append(Gtk.Label(label='Pyannote setup (local worker, keyring, optional Hugging Face proxy):'))
+        link = Gtk.LinkButton(uri='https://github.com/harsh098/meeting-recorder#speaker-diarization',
+                              label='Open pyannote setup instructions')
+        settings_box.append(link)
         save = Gtk.Button(label='Save settings')
         save.connect('clicked', self.save_settings)
         settings_box.append(save)
         self.refresh_sessions()
-        self.status.set_text('Ready. Get consent before recording other people.')
+        self.status.set_text('Ready. Get consent before recording other people.' if CONFIG.exists()
+                             else 'First run: review the Whisper and Ollama endpoints below, then save settings.')
         window.present()
 
     def save_settings(self, *_):
