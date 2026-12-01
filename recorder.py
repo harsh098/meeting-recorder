@@ -9,6 +9,7 @@ import uuid
 import wave
 from datetime import datetime
 from pathlib import Path
+from collections import deque
 from bisect import bisect_right
 
 import gi
@@ -99,7 +100,6 @@ def diarize(path):
         raise RuntimeError('Start the local pyannote worker on port 8181 and retry.') from exc
 
 
-LIVE_SECONDS = 12
 LIVE_RATE = 16000
 
 
@@ -115,31 +115,65 @@ def whisper_clip(wav, settings, timestamped=False):
                    f'multipart/form-data; boundary={boundary}', settings['ca'])
 
 
+def speech_clips(pcm, stopped):
+    frame_bytes = 1024  # 512 PCM16 samples, or 32 ms
+    batch_bytes = 16 * frame_bytes
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    context = b''
+    pre_roll = deque(maxlen=8)
+    clip = []
+    silence = frame_index = start = 0
+    while True:
+        remaining = os.fstat(pcm.fileno()).st_size - pcm.tell()
+        if remaining < batch_bytes and not stopped.is_set():
+            stopped.wait(0.15)
+            continue
+        raw = pcm.read(min(remaining, batch_bytes) & ~1)
+        if not raw:
+            if clip:
+                yield start, b''.join(clip)
+            return
+        frames = [raw[i:i + frame_bytes] for i in range(0, len(raw), frame_bytes)]
+        padded = raw + bytes(-len(raw) % frame_bytes)
+        req = urllib.request.Request('http://127.0.0.1:8181/vad', data=context + padded,
+                                     headers={'Content-Type': 'application/octet-stream'})
+        with opener.open(req, timeout=30) as response:
+            active = json.load(response)['speech'][-len(frames):]
+        context = (context + padded)[-8 * frame_bytes:]
+        for frame, speaking in zip(frames, active, strict=True):
+            if not clip:
+                if speaking:
+                    start = frame_index - len(pre_roll)
+                    clip = list(pre_roll)
+                    pre_roll.clear()
+                else:
+                    pre_roll.append(frame)
+            if clip or speaking:
+                clip.append(frame)
+                silence = 0 if speaking else silence + 1
+                if silence >= 19 or len(clip) >= 468:
+                    yield start, b''.join(clip[:-15] if silence >= 19 else clip)
+                    clip = []
+                    silence = 0
+            frame_index += 1
+
+
 def live_transcribe(folder, settings, stopped, on_text):
     spool = folder / '.live.pcm'
-    chunk_bytes = LIVE_SECONDS * LIVE_RATE * 2
-    offset = 0
     try:
         with spool.open('rb') as pcm:
-            while True:
-                remaining = os.fstat(pcm.fileno()).st_size - pcm.tell()
-                if remaining < chunk_bytes and not stopped.is_set():
-                    stopped.wait(0.25)
-                    continue
-                sample = pcm.read(min(remaining, chunk_bytes) & ~1)
-                if not sample:
-                    return
+            for start, sample in speech_clips(pcm, stopped):
                 buf = io.BytesIO()
                 with wave.open(buf, 'wb') as clip:
                     clip.setparams((1, 2, LIVE_RATE, 0, 'NONE', 'not compressed'))
                     clip.writeframes(sample)
                 text = whisper_clip(buf.getvalue(), settings)['text'].strip()
                 if text:
+                    offset = start * 512 // LIVE_RATE
                     line = f'[{offset // 60:02d}:{offset % 60:02d}] {text}\n\n'
                     with (folder / 'transcript.txt').open('a', encoding='utf-8') as output:
                         output.write(line)
                     on_text(line)
-                offset += LIVE_SECONDS
     finally:
         stopped.wait()
         spool.unlink(missing_ok=True)
@@ -382,7 +416,7 @@ class Recorder(Gtk.Application):
             view.get_buffer().set_text('')
         self.notebook.set_current_page(0)
         source = 'microphone + system output' if mix else 'microphone'
-        self.status.set_text(f'Recording {source} · transcript updates about every {LIVE_SECONDS} seconds.')
+        self.status.set_text(f'Recording {source} · live transcript updates after speech pauses.')
         self.live_stop = stopped = threading.Event()
         self.live_error = None
         settings = self.settings.copy()

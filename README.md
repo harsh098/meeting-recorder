@@ -17,7 +17,7 @@ On GNOME Wayland, use Settings → Keyboard → View and Customize Shortcuts →
 ## Use
 
 - **Voice note:** record the default microphone. **Meeting:** uses the same mic and optionally mixes in a PipeWire/PulseAudio sink monitor. For a physical meeting leave system audio off. System audio includes any sound played through the selected sink. If the default monitor differs from the desired one, find its name with `pactl list short sources` on the host and set it in the app.
-- Follow the live **Transcript** while recording. Whisper receives sequential 12-second clips; updates arrive after each clip is processed. **Stop recording** saves the WAV and transcribes the final partial clip. If the endpoint fails, use **Re-transcribe** on the saved recording.
+- Follow the live **Transcript** while recording. The local Silero worker skips silence and sends detected speech to Whisper after about 600 ms of quiet, with 256 ms of pre-roll and a 15-second cap for continuous speech. **Stop recording** saves the full WAV and flushes remaining speech. If either backend fails, use **Re-transcribe** on the saved recording.
 - **Label speakers** runs diarization on an existing recording and puts the result in the **Speakers** tab and `speakers.txt`. It leaves the original transcript intact.
 - **Summarize** sends transcript text, not audio, to the configured Ollama chat model. Whisper does transcription, not text summarization. Long transcripts get section summaries. Review output before relying on it.
 - Saved files: `~/.var/app/io.github.harsh098.MeetingRecorder/data/sessions/`. No automatic uploads or analytics. Audio and transcripts are sent only to the endpoints you configure when processing is requested.
@@ -35,8 +35,10 @@ The Flatpak uses a separate CPU worker on the same host. Install [uv](https://do
 venv="$HOME/.local/share/meeting-recorder/diarization-venv"
 uv venv --python 3.12 "$venv"
 uv pip install --python "$venv/bin/python" --index-url https://download.pytorch.org/whl/cpu torch==2.8.0 torchaudio==2.8.0
-uv pip install --python "$venv/bin/python" pyannote.audio==4.1.1 torchcodec==0.7.0 torch==2.8.0 torchaudio==2.8.0
+uv pip install --python "$venv/bin/python" pyannote.audio==4.1.1 torchcodec==0.7.0 torch==2.8.0 torchaudio==2.8.0 silero-vad==6.2.0
 ```
+
+The same local worker serves Silero VAD and speaker diarization. When upgrading, install the updated worker script as shown below and restart `meeting-diarization.service`.
 
 Accept the [Community-1 model terms](https://huggingface.co/pyannote/speaker-diarization-community-1), then run the host setup from a desktop terminal:
 

@@ -21,6 +21,7 @@ def main():
     import torch
     from huggingface_hub.errors import GatedRepoError
     from pyannote.audio import Pipeline
+    from silero_vad import load_silero_vad
 
     torch.set_num_threads(4)
     try:
@@ -31,6 +32,7 @@ def main():
     if pipeline is None:
         parser.error('Could not load Community-1. Accept its terms and run hf auth login.')
     pipeline.to(torch.device('cpu'))
+    vad = load_silero_vad(onnx=True)
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
@@ -49,6 +51,8 @@ def main():
             self.reply(200, {'status': 'ok'}) if self.path == '/health' else self.send_error(404)
 
         def do_POST(self):
+            if self.path == '/vad':
+                return self.detect_speech()
             if self.path != '/diarize':
                 return self.send_error(404)
             if self.headers.get('Host') != '127.0.0.1:8181' or self.headers.get('Origin'):
@@ -89,6 +93,24 @@ def main():
                 return self.send_error(500, 'Diarization failed')
             self.reply(200, {'turns': [{'start': span.start, 'end': span.end, 'speaker': speaker}
                                        for span, _, speaker in result.exclusive_speaker_diarization.itertracks(yield_label=True)]})
+
+        def detect_speech(self):
+            if self.headers.get('Host') != '127.0.0.1:8181' or self.headers.get('Origin'):
+                return self.send_error(403)
+            if self.headers.get_content_type() != 'application/octet-stream':
+                return self.send_error(415)
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                if not 0 < length <= 40960 or length % 1024:
+                    return self.send_error(400, 'Expected up to 40 PCM16 frames of 512 samples')
+                pcm = self.rfile.read(length)
+                if len(pcm) != length:
+                    return self.send_error(400, 'Incomplete PCM')
+            except (ValueError, TimeoutError):
+                return self.send_error(400, 'Invalid PCM')
+            samples = torch.from_numpy(np.frombuffer(pcm, dtype='<i2').astype(np.float32)).div_(32768)
+            vad.reset_states()
+            self.reply(200, {'speech': [vad(frame, 16000).item() >= 0.5 for frame in samples.split(512)]})
 
     with HTTPServer(('127.0.0.1', 8181), Handler) as server:
         print('Pyannote ready at http://127.0.0.1:8181', flush=True)
