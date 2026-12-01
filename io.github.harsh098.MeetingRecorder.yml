@@ -1,0 +1,22 @@
+app-id: io.github.harsh098.MeetingRecorder
+runtime: org.gnome.Platform
+runtime-version: '50'
+sdk: org.gnome.Sdk
+command: meeting-recorder
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --socket=pulseaudio
+  - --share=network
+modules:
+  - name: meeting-recorder
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 recorder.py /app/bin/meeting-recorder
+      - install -Dm644 io.github.harsh098.MeetingRecorder.desktop /app/share/applications/io.github.harsh098.MeetingRecorder.desktop
+    sources:
+      - type: file
+        path: recorder.py
+      - type: file
+        path: io.github.harsh098.MeetingRecorder.desktop

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Meeting Recorder
+Comment=Record and transcribe voice notes and meetings
+Exec=meeting-recorder
+Categories=AudioVideo;Audio;Utility;
+Terminal=false
