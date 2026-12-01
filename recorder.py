@@ -99,6 +99,52 @@ def diarize(path):
         raise RuntimeError('Start the local pyannote worker on port 8181 and retry.') from exc
 
 
+LIVE_SECONDS = 12
+LIVE_RATE = 16000
+
+
+def whisper_clip(wav, settings, timestamped=False):
+    boundary = uuid.uuid4().hex
+    body = b''
+    if timestamped:
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\n'
+                'verbose_json\r\n').encode()
+    body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="clip.wav"\r\n'
+             'Content-Type: audio/wav\r\n\r\n').encode() + wav + f'\r\n--{boundary}--\r\n'.encode()
+    return request(settings['whisper'], '/audio/transcriptions', body,
+                   f'multipart/form-data; boundary={boundary}', settings['ca'])
+
+
+def live_transcribe(folder, settings, stopped, on_text):
+    spool = folder / '.live.pcm'
+    chunk_bytes = LIVE_SECONDS * LIVE_RATE * 2
+    offset = 0
+    try:
+        with spool.open('rb') as pcm:
+            while True:
+                remaining = os.fstat(pcm.fileno()).st_size - pcm.tell()
+                if remaining < chunk_bytes and not stopped.is_set():
+                    stopped.wait(0.25)
+                    continue
+                sample = pcm.read(min(remaining, chunk_bytes) & ~1)
+                if not sample:
+                    return
+                buf = io.BytesIO()
+                with wave.open(buf, 'wb') as clip:
+                    clip.setparams((1, 2, LIVE_RATE, 0, 'NONE', 'not compressed'))
+                    clip.writeframes(sample)
+                text = whisper_clip(buf.getvalue(), settings)['text'].strip()
+                if text:
+                    line = f'[{offset // 60:02d}:{offset % 60:02d}] {text}\n\n'
+                    with (folder / 'transcript.txt').open('a', encoding='utf-8') as output:
+                        output.write(line)
+                    on_text(line)
+                offset += LIVE_SECONDS
+    finally:
+        stopped.wait()
+        spool.unlink(missing_ok=True)
+
+
 def transcribe(path, settings, turns=None):
     result = []
     with wave.open(str(path), 'rb') as audio:
@@ -108,15 +154,7 @@ def transcribe(path, settings, turns=None):
             with wave.open(buf, 'wb') as clip:
                 clip.setparams(audio.getparams())
                 clip.writeframes(audio.readframes(rate * 240))
-            boundary = uuid.uuid4().hex
-            body = b''
-            if turns is not None:
-                body = (f'--{boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\n'
-                        'verbose_json\r\n').encode()
-            body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="clip.wav"\r\n'
-                     'Content-Type: audio/wav\r\n\r\n').encode() + buf.getvalue() + f'\r\n--{boundary}--\r\n'.encode()
-            response = request(settings['whisper'], '/audio/transcriptions', body,
-                               f'multipart/form-data; boundary={boundary}', settings['ca'])
+            response = whisper_clip(buf.getvalue(), settings, timestamped=turns is not None)
             text = response['text'].strip()
             if turns is not None and text:
                 if not response.get('segments'):
@@ -158,36 +196,57 @@ class Recorder(Gtk.Application):
         super().__init__(application_id=APP_ID)
         self.pipeline = self.session = None
         self.busy = False
+        self.live_stop = None
+        self.live_error = None
         self.settings = DEFAULTS | (json.loads(CONFIG.read_text()) if CONFIG.exists() else {})
 
     def do_activate(self):
         if self.props.active_window:
             self.props.active_window.present()
             return
-        window = Gtk.ApplicationWindow(application=self, title='Meeting Recorder', default_width=830, default_height=650)
+        window = Gtk.ApplicationWindow(application=self, title='Meeting Recorder', default_width=1050, default_height=700)
         window.connect('close-request', self.close_request)
-        layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=14, margin_bottom=14, margin_start=14, margin_end=14)
-        window.set_child(layout)
+        header = Gtk.HeaderBar()
+        window.set_titlebar(header)
+        body = Gtk.Box()
+        window.set_child(body)
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=12,
+                          margin_bottom=12, margin_start=12, margin_end=12, width_request=225)
+        body.append(sidebar)
+        body.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=18,
+                         margin_bottom=18, margin_start=20, margin_end=20, hexpand=True)
+        body.append(layout)
         bar = Gtk.Box(spacing=8)
         layout.append(bar)
-        def button(label, callback):
+        def button(label, callback, parent=bar):
             item = Gtk.Button(label=label)
             item.connect('clicked', callback)
-            bar.append(item)
+            parent.append(item)
             return item
-        self.note = button('Voice note', lambda *_: self.start('note'))
-        self.meeting = button('Meeting', lambda *_: self.start('meeting'))
-        self.stop = button('Stop & transcribe', self.finish)
-        self.retry = button('Transcribe', lambda *_: self.process_transcript())
+        self.meeting = button('New meeting', lambda *_: self.start('meeting'), sidebar)
+        self.meeting.add_css_class('suggested-action')
+        self.note = button('New voice note', lambda *_: self.start('note'), sidebar)
+        self.output = Gtk.CheckButton(label='Include system audio')
+        sidebar.append(self.output)
+        sidebar.append(Gtk.Separator())
+        history_title = Gtk.Label(label='Recording history', xalign=0)
+        history_title.add_css_class('heading')
+        sidebar.append(history_title)
+        self.selector = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.selector.add_css_class('navigation-sidebar')
+        self.selector.connect('row-selected', self.select_session)
+        history = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        history.set_child(self.selector)
+        sidebar.append(history)
+        self.session_label = Gtk.Label(label='No saved recordings', xalign=0, wrap=True)
+        self.session_label.add_css_class('title-2')
+        layout.prepend(self.session_label)
+        self.stop = button('Stop recording', self.finish)
+        self.stop.add_css_class('destructive-action')
+        self.retry = button('Re-transcribe', lambda *_: self.process_transcript())
         self.speakers = button('Label speakers', lambda *_: self.process_speakers())
         self.summary = button('Summarize', lambda *_: self.process_summary())
-        self.output = Gtk.CheckButton(label='Include system audio for meetings')
-        layout.append(self.output)
-        self.session_label = Gtk.Label(label='Saved recordings', xalign=0)
-        layout.append(self.session_label)
-        self.selector = Gtk.DropDown()
-        self.selector.connect('notify::selected', self.select_session)
-        layout.append(self.selector)
         self.status = Gtk.Label(xalign=0, wrap=True)
         layout.append(self.status)
         self.notebook = notebook = Gtk.Notebook(vexpand=True)
@@ -199,10 +258,13 @@ class Recorder(Gtk.Application):
             scroll = Gtk.ScrolledWindow()
             scroll.set_child(view)
             notebook.append_page(scroll, Gtk.Label(label=title))
-        expander = Gtk.Expander(label='Setup and endpoint settings', expanded=not CONFIG.exists())
-        layout.append(expander)
-        settings_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        expander.set_child(settings_box)
+        settings = Gtk.MenuButton(label='Settings')
+        header.pack_end(settings)
+        popover = Gtk.Popover()
+        settings.set_popover(popover)
+        settings_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                               margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
+        popover.set_child(settings_box)
         self.entries = {}
         for key, label in [('whisper','Whisper API base URL'), ('ollama','Ollama API base URL'), ('model','Ollama summary model'), ('monitor','System audio monitor source')]:
             entry = Gtk.Entry(text=self.settings[key], hexpand=True)
@@ -228,6 +290,8 @@ class Recorder(Gtk.Application):
         self.status.set_text('Ready. Get consent before recording other people.' if CONFIG.exists()
                              else 'First run: review the Whisper and Ollama endpoints below, then save settings.')
         window.present()
+        if not CONFIG.exists():
+            settings.popup()
 
     def save_settings(self, *_):
         config = {key: entry.get_text().strip() for key, entry in self.entries.items()}
@@ -246,16 +310,25 @@ class Recorder(Gtk.Application):
 
     def refresh_sessions(self, selected=None):
         self.sessions = sorted((p for p in DATA.glob('*') if (p / 'recording.wav').exists()), reverse=True)
-        self.selector.set_model(Gtk.StringList.new([p.name for p in self.sessions]))
-        if selected in self.sessions:
-            self.selector.set_selected(self.sessions.index(selected))
+        while row := self.selector.get_row_at_index(0):
+            self.selector.remove(row)
+        for path in self.sessions:
+            parts = path.name.split('-')
+            title = 'Voice note' if 'note' in parts else 'Meeting'
+            timestamp = path.name[:19].replace('_', '  ')
+            label = Gtk.Label(label=f'{title}\n{timestamp}', xalign=0, margin_top=8,
+                              margin_bottom=8, margin_start=8)
+            self.selector.append(label)
+        if self.sessions:
+            index = self.sessions.index(selected) if selected in self.sessions else 0
+            self.selector.select_row(self.selector.get_row_at_index(index))
         self.select_session()
 
     def select_session(self, *_):
-        index = self.selector.get_selected()
-        self.session = self.sessions[index] if index < len(self.sessions) else None
-        self.session_label.set_text(f'Showing saved recording: {self.session.name}' if self.session
-                                    else 'No saved recordings')
+        row = self.selector.get_selected_row()
+        self.session = self.sessions[row.get_index()] if row else None
+        self.session_label.set_text(self.session.name.rsplit('-', 1)[0].replace('_', ' · ') if self.session
+                                    else 'Start a new meeting or voice note')
         for name, view in [('transcript.txt', self.transcript), ('speakers.txt', self.speaker_text),
                            ('summary.txt', self.summary_text)]:
             path = self.session / name if self.session else None
@@ -283,14 +356,17 @@ class Recorder(Gtk.Application):
             folder.mkdir(parents=True, mode=0o700)
             mix = kind == 'meeting' and self.output.get_active()
             caps = 'audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=16000,channels=1'
+            sinks = ('tee name=audio ! queue ! wavenc ! filesink name=output '
+                     'audio. ! queue ! filesink name=spool buffer-mode=unbuffered')
             if mix:
-                pipeline = Gst.parse_launch(f'audiomixer name=mix ! {caps} ! wavenc ! filesink name=output '
+                pipeline = Gst.parse_launch(f'audiomixer name=mix ! {caps} ! {sinks} '
                                             f'pulsesrc ! {caps} ! queue ! mix. '
                                             f'pulsesrc name=monitor ! {caps} ! queue ! mix.')
                 pipeline.get_by_name('monitor').set_property('device', self.settings['monitor'])
             else:
-                pipeline = Gst.parse_launch(f'pulsesrc ! {caps} ! wavenc ! filesink name=output')
+                pipeline = Gst.parse_launch(f'pulsesrc ! {caps} ! {sinks}')
             pipeline.get_by_name('output').set_property('location', str(folder / 'recording.wav'))
+            pipeline.get_by_name('spool').set_property('location', str(folder / '.live.pcm'))
             bus = pipeline.get_bus()
             bus.add_signal_watch()
             bus.connect('message', self.on_message, folder)
@@ -306,7 +382,20 @@ class Recorder(Gtk.Application):
             view.get_buffer().set_text('')
         self.notebook.set_current_page(0)
         source = 'microphone + system output' if mix else 'microphone'
-        self.status.set_text(f'Recording {source} to a new session. Select Stop & transcribe when done.')
+        self.status.set_text(f'Recording {source} · transcript updates about every {LIVE_SECONDS} seconds.')
+        self.live_stop = stopped = threading.Event()
+        self.live_error = None
+        settings = self.settings.copy()
+
+        def worker():
+            try:
+                live_transcribe(folder, settings, stopped, lambda line: GLib.idle_add(self.append_live, line))
+                message = 'Recording saved.' if (folder / 'transcript.txt').exists() else 'Recording saved. No speech transcribed.'
+            except Exception as exc:
+                message = f'Live transcription failed: {exc}. Use Re-transcribe to retry from saved audio.'
+            GLib.idle_add(self.live_done, folder, message)
+
+        threading.Thread(target=worker, daemon=True).start()
         self.controls()
 
     def finish(self, *_):
@@ -316,9 +405,7 @@ class Recorder(Gtk.Application):
         self.controls()
         self.status.set_text('Finalizing audio…')
         if not self.pipeline.send_event(Gst.Event.new_eos()):
-            self.teardown()
-            self.status.set_text('Could not finalize recording.')
-            self.refresh_sessions()
+            self.end_capture('Could not finalize recording.')
 
     def teardown(self):
         self.pipeline.get_bus().remove_signal_watch()
@@ -326,17 +413,36 @@ class Recorder(Gtk.Application):
         self.pipeline = None
         self.busy = False
 
+    def end_capture(self, error=None):
+        self.teardown()
+        self.busy = True
+        self.live_error = error
+        self.status.set_text('Finishing transcript…')
+        self.controls()
+        self.live_stop.set()
+
     def on_message(self, bus, message, folder):
+        if not self.pipeline:
+            return
         if message.type == Gst.MessageType.ERROR:
             error, _ = message.parse_error()
-            self.teardown()
-            self.refresh_sessions(folder)
-            self.status.set_text(f'Audio error: {error.message}')
+            self.end_capture(f'Audio error: {error.message}')
         elif message.type == Gst.MessageType.EOS:
-            self.teardown()
-            self.refresh_sessions(folder)
-            self.notebook.set_current_page(0)
-            self.process_transcript()
+            self.end_capture()
+
+    def append_live(self, line):
+        buffer = self.transcript.get_buffer()
+        buffer.insert(buffer.get_end_iter(), line)
+        self.transcript.scroll_to_mark(buffer.get_insert(), 0, False, 0, 0)
+        return GLib.SOURCE_REMOVE
+
+    def live_done(self, folder, message):
+        self.busy = False
+        self.live_stop = None
+        self.refresh_sessions(folder)
+        self.notebook.set_current_page(0)
+        self.status.set_text(self.live_error or message)
+        return GLib.SOURCE_REMOVE
 
     def process_transcript(self):
         self.run_job('Transcribing…', 'transcript.txt', lambda folder, settings: transcribe(folder / 'recording.wav', settings))

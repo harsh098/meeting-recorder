@@ -17,7 +17,7 @@ On GNOME Wayland, use Settings → Keyboard → View and Customize Shortcuts →
 ## Use
 
 - **Voice note:** record the default microphone. **Meeting:** uses the same mic and optionally mixes in a PipeWire/PulseAudio sink monitor. For a physical meeting leave system audio off. System audio includes any sound played through the selected sink. If the default monitor differs from the desired one, find its name with `pactl list short sources` on the host and set it in the app.
-- **Stop & transcribe** finalizes a local WAV and sends it in four-minute chunks to a Whisper OpenAI-compatible transcription endpoint. If transcription fails, select the saved recording and use **Transcribe** again.
+- Follow the live **Transcript** while recording. Whisper receives sequential 12-second clips; updates arrive after each clip is processed. **Stop recording** saves the WAV and transcribes the final partial clip. If the endpoint fails, use **Re-transcribe** on the saved recording.
 - **Label speakers** runs diarization on an existing recording and puts the result in the **Speakers** tab and `speakers.txt`. It leaves the original transcript intact.
 - **Summarize** sends transcript text, not audio, to the configured Ollama chat model. Whisper does transcription, not text summarization. Long transcripts get section summaries. Review output before relying on it.
 - Saved files: `~/.var/app/io.github.harsh098.MeetingRecorder/data/sessions/`. No automatic uploads or analytics. Audio and transcripts are sent only to the endpoints you configure when processing is requested.
