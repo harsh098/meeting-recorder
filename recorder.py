@@ -183,12 +183,14 @@ class Recorder(Gtk.Application):
         self.summary = button('Summarize', lambda *_: self.process_summary())
         self.output = Gtk.CheckButton(label='Include system audio for meetings')
         layout.append(self.output)
+        self.session_label = Gtk.Label(label='Saved recordings', xalign=0)
+        layout.append(self.session_label)
         self.selector = Gtk.DropDown()
         self.selector.connect('notify::selected', self.select_session)
         layout.append(self.selector)
         self.status = Gtk.Label(xalign=0, wrap=True)
         layout.append(self.status)
-        notebook = Gtk.Notebook(vexpand=True)
+        self.notebook = notebook = Gtk.Notebook(vexpand=True)
         layout.append(notebook)
         self.transcript = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
         self.summary_text = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
@@ -252,6 +254,8 @@ class Recorder(Gtk.Application):
     def select_session(self, *_):
         index = self.selector.get_selected()
         self.session = self.sessions[index] if index < len(self.sessions) else None
+        self.session_label.set_text(f'Showing saved recording: {self.session.name}' if self.session
+                                    else 'No saved recordings')
         for name, view in [('transcript.txt', self.transcript), ('speakers.txt', self.speaker_text),
                            ('summary.txt', self.summary_text)]:
             path = self.session / name if self.session else None
@@ -297,7 +301,12 @@ class Recorder(Gtk.Application):
         except (OSError, GLib.Error, RuntimeError) as exc:
             self.status.set_text(str(exc))
             return
-        self.status.set_text('Recording microphone + system output…' if mix else 'Recording microphone…')
+        self.session_label.set_text(f'New recording: {folder.name}')
+        for view in (self.transcript, self.speaker_text, self.summary_text):
+            view.get_buffer().set_text('')
+        self.notebook.set_current_page(0)
+        source = 'microphone + system output' if mix else 'microphone'
+        self.status.set_text(f'Recording {source} to a new session. Select Stop & transcribe when done.')
         self.controls()
 
     def finish(self, *_):
@@ -326,6 +335,7 @@ class Recorder(Gtk.Application):
         elif message.type == Gst.MessageType.EOS:
             self.teardown()
             self.refresh_sessions(folder)
+            self.notebook.set_current_page(0)
             self.process_transcript()
 
     def process_transcript(self):
