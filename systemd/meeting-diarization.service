@@ -1,0 +1,12 @@
+[Unit]
+Description=Meeting Recorder local pyannote worker
+
+[Service]
+ExecStart=%h/.local/share/meeting-recorder/diarization-venv/bin/python %h/.local/share/meeting-recorder/diarize_worker.py
+Restart=on-failure
+RestartSec=30s
+RestartPreventExitStatus=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
